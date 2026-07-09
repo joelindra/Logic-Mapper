@@ -1,13 +1,25 @@
 package burp;
 
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.HttpRequestResponse;
+
 import javax.swing.*;
+import javax.swing.KeyStroke;
+import javax.swing.AbstractAction;
 import java.awt.*;
 import java.awt.event.*;
+import java.awt.event.ActionEvent;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.ArrayList;
 
 public class LogicMapperCanvas extends JPanel {
     
     private final List<RequestNode> nodes;
+    private final MontoyaApi api;
+    private final LogicMapperTab tab;
     private RequestNode selectedNode;
     private RequestNode draggedNode;
     private Point dragOffset;
@@ -15,11 +27,16 @@ public class LogicMapperCanvas extends JPanel {
     private boolean isConnecting;
     private RequestNode connectionStart;
     private Connection hoveredConnection;
-    
+    private SelectionListener selectionListener;
+
     private static final int NODE_WIDTH = 200;
     private static final int NODE_HEIGHT = 80;
     private static final int ARROW_SIZE = 10;
     private static final int CONNECTION_HIT_DISTANCE = 8; // Distance in pixels to detect click on connection
+
+    public interface SelectionListener {
+        void onNodeSelected(RequestNode node);
+    }
     
     // Inner class to represent a connection
     private static class Connection {
@@ -32,8 +49,10 @@ public class LogicMapperCanvas extends JPanel {
         }
     }
     
-    public LogicMapperCanvas(List<RequestNode> nodes) {
+    public LogicMapperCanvas(List<RequestNode> nodes, MontoyaApi api, LogicMapperTab tab) {
         this.nodes = nodes;
+        this.api = api;
+        this.tab = tab;
         this.mousePos = new Point();
         
         setBackground(new Color(245, 245, 250));
@@ -43,14 +62,22 @@ public class LogicMapperCanvas extends JPanel {
         addMouseListener(new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent e) {
-                handleMousePressed(e);
+                if (e.isPopupTrigger()) {
+                    checkForPopup(e);
+                } else {
+                    handleMousePressed(e);
+                }
             }
-            
+
             @Override
             public void mouseReleased(MouseEvent e) {
-                handleMouseReleased(e);
+                if (e.isPopupTrigger()) {
+                    checkForPopup(e);
+                } else {
+                    handleMouseReleased(e);
+                }
             }
-            
+
             @Override
             public void mouseClicked(MouseEvent e) {
                 handleMouseClicked(e);
@@ -74,41 +101,63 @@ public class LogicMapperCanvas extends JPanel {
                 }
             }
         });
+
+        // Keyboard bindings to delete the selected node with Delete or Backspace
+        this.getInputMap(JComponent.WHEN_FOCUSED).put(KeyStroke.getKeyStroke("DELETE"), "deleteSelectedNode");
+        this.getInputMap(JComponent.WHEN_FOCUSED).put(KeyStroke.getKeyStroke("BACK_SPACE"), "deleteSelectedNode");
+        this.getActionMap().put("deleteSelectedNode", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (selectedNode != null) {
+                    nodes.remove(selectedNode);
+                    // Remove all connections associated with the deleted node
+                    for (RequestNode n : nodes) {
+                        n.removeConnection(selectedNode);
+                    }
+                    setSelectedNode(null);
+                    repaint();
+                }
+            }
+        });
+        this.setFocusable(true);
+    }
+
+    public void setSelectionListener(SelectionListener listener) {
+        this.selectionListener = listener;
+    }
+
+    public void setSelectedNode(RequestNode node) {
+        this.selectedNode = node;
+        if (selectionListener != null) {
+            selectionListener.onNodeSelected(node);
+        }
+        repaint();
     }
     
     private void handleMousePressed(MouseEvent e) {
+        // Request focus so keyboard shortcuts (like DELETE) work
+        this.requestFocusInWindow();
+
         // Check if clicking on a connection first
         Connection clickedConnection = getConnectionAt(e.getPoint());
-        
-        if (e.isPopupTrigger() || (e.getButton() == MouseEvent.BUTTON3)) {
-            if (clickedConnection != null) {
-                // Show context menu for connection
-                showConnectionContextMenu(e, clickedConnection);
-            } else {
-                RequestNode clickedNode = getNodeAt(e.getPoint());
-                showContextMenu(e, clickedNode);
-            }
-            return;
-        }
-        
+
         // Handle connection deletion with Shift+Click
         if (clickedConnection != null && (e.isShiftDown() || e.getButton() == MouseEvent.BUTTON2)) {
             clickedConnection.from.removeConnection(clickedConnection.to);
             repaint();
             return;
         }
-        
+
         RequestNode clickedNode = getNodeAt(e.getPoint());
-        
+
         if (clickedNode != null) {
             // Check for Ctrl+Click or Cmd+Click (Mac) to start connection mode
             if (e.isControlDown() || e.isMetaDown()) {
                 // Start connection mode - set the starting node
                 isConnecting = true;
                 connectionStart = clickedNode;
-                selectedNode = clickedNode;
+                setSelectedNode(clickedNode);
                 draggedNode = null; // Prevent dragging when connecting
-                repaint();
                 return;
             } else if (isConnecting && connectionStart != null) {
                 // We're in connection mode and user clicked on a node (without Ctrl)
@@ -122,9 +171,8 @@ public class LogicMapperCanvas extends JPanel {
                 // Clear connection mode
                 isConnecting = false;
                 connectionStart = null;
-                selectedNode = clickedNode;
+                setSelectedNode(clickedNode);
                 draggedNode = null;
-                repaint();
                 return;
             } else {
                 // Normal mode - allow dragging
@@ -133,7 +181,7 @@ public class LogicMapperCanvas extends JPanel {
                     e.getX() - clickedNode.getX(),
                     e.getY() - clickedNode.getY()
                 );
-                selectedNode = clickedNode;
+                setSelectedNode(clickedNode);
                 // Clear connection mode if it was active
                 isConnecting = false;
                 connectionStart = null;
@@ -145,9 +193,8 @@ public class LogicMapperCanvas extends JPanel {
                 isConnecting = false;
                 connectionStart = null;
             }
-            selectedNode = null;
+            setSelectedNode(null);
         }
-        repaint();
     }
     
     private void handleMouseReleased(MouseEvent e) {
@@ -201,6 +248,19 @@ public class LogicMapperCanvas extends JPanel {
         return null;
     }
     
+    private void checkForPopup(MouseEvent e) {
+        Connection clickedConnection = getConnectionAt(e.getPoint());
+        if (clickedConnection != null) {
+            showConnectionContextMenu(e, clickedConnection);
+        } else {
+            RequestNode clickedNode = getNodeAt(e.getPoint());
+            if (clickedNode != null) {
+                setSelectedNode(clickedNode);
+            }
+            showContextMenu(e, clickedNode);
+        }
+    }
+
     private void showContextMenu(MouseEvent e, RequestNode node) {
         JPopupMenu menu = new JPopupMenu();
         
@@ -211,7 +271,22 @@ public class LogicMapperCanvas extends JPanel {
                 repaint();
             });
             menu.add(editItem);
-            
+
+            menu.addSeparator();
+
+            // Burp integration
+            JMenuItem repeaterItem = new JMenuItem("Send to Repeater");
+            repeaterItem.addActionListener(ev -> {
+                api.repeater().sendToRepeater(node.getMessage().request(), node.getDisplayName());
+            });
+            menu.add(repeaterItem);
+
+            JMenuItem intruderItem = new JMenuItem("Send to Intruder");
+            intruderItem.addActionListener(ev -> {
+                api.intruder().sendToIntruder(node.getMessage().request());
+            });
+            menu.add(intruderItem);
+
             menu.addSeparator();
             
             // Connect to submenu
@@ -266,18 +341,62 @@ public class LogicMapperCanvas extends JPanel {
                 for (RequestNode n : nodes) {
                     n.removeConnection(node);
                 }
+                if (selectedNode == node) {
+                    setSelectedNode(null);
+                }
                 repaint();
             });
             menu.add(deleteItem);
         } else {
-            JMenuItem addNoteItem = new JMenuItem("Add Note");
-            addNoteItem.addActionListener(ev -> {
-                // TODO: Add standalone note functionality
+            JMenuItem addCustomNodeItem = new JMenuItem("Add Custom Note Node");
+            addCustomNodeItem.addActionListener(ev -> {
+                addCustomNode(e.getPoint());
             });
-            menu.add(addNoteItem);
+            menu.add(addCustomNodeItem);
+
+            menu.addSeparator();
+
+            JMenuItem clearAllItem = new JMenuItem("Clear All");
+            clearAllItem.addActionListener(ev -> {
+                tab.clearAllNodes();
+            });
+            menu.add(clearAllItem);
+
+            menu.addSeparator();
+
+            JMenuItem exportItem = new JMenuItem("Export to JSON");
+            exportItem.addActionListener(ev -> {
+                tab.exportToJson();
+            });
+            menu.add(exportItem);
+
+            JMenuItem importItem = new JMenuItem("Import from JSON");
+            importItem.addActionListener(ev -> {
+                tab.importFromJson();
+            });
+            menu.add(importItem);
         }
-        
+
         menu.show(this, e.getX(), e.getY());
+    }
+
+    private void addCustomNode(Point p) {
+        try {
+            HttpRequest mockRequest = HttpRequest.httpRequestFromUrl("http://logic.mapper/custom-note")
+                .withMethod("NOTE");
+            HttpRequestResponse mockMessage = HttpRequestResponse.httpRequestResponse(mockRequest, null);
+
+            RequestNode customNode = new RequestNode(mockMessage, api);
+            customNode.setDisplayName("Custom Note");
+            customNode.setNotes("Write your business logic step description here.");
+            customNode.setX(p.x - 100);
+            customNode.setY(p.y - 40);
+
+            nodes.add(customNode);
+            setSelectedNode(customNode);
+        } catch (Throwable ex) {
+            api.logging().logToError("Logic Mapper: Error adding custom node: " + ex.getMessage());
+        }
     }
     
     private void showConnectionContextMenu(MouseEvent e, Connection connection) {

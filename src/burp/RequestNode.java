@@ -1,9 +1,11 @@
 package burp;
 
 import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.core.ByteArray;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
-import burp.api.montoya.http.message.responses.HttpResponse;
+import burp.api.montoya.ui.editor.EditorOptions;
+import burp.api.montoya.ui.editor.RawEditor;
 
 import javax.swing.*;
 import java.awt.*;
@@ -13,12 +15,13 @@ import java.util.List;
 
 public class RequestNode {
     
-    private final HttpRequestResponse message;
+    private HttpRequestResponse message;
     private final MontoyaApi api;
     private int x, y;
     private String notes;
     private final List<RequestNode> connections;
     private String displayName;
+    private boolean isCustomNode = false;
     
     private static final int NODE_WIDTH = 200;
     private static final int NODE_HEIGHT = 80;
@@ -31,28 +34,51 @@ public class RequestNode {
         this.notes = "";
         this.x = 50;
         this.y = 100;
-        
-        // Generate display name from request
-        HttpRequest request = message.request();
-        String method = request != null ? request.method() : "UNKNOWN";
-        if (method == null) method = "UNKNOWN";
-        
-        String url = (request != null && request.url() != null) ? request.url() : "";
-        
-        // Extract short URL path
+
+        String method = "UNKNOWN";
+        String url = "";
+        String path = null;
+
         try {
-            String path = request != null ? request.path() : null;
-            if (path != null) {
-                if (path.length() > 30) {
-                    path = path.substring(0, 27) + "...";
+            HttpRequest request = message.request();
+            if (request != null) {
+                try {
+                    method = request.method();
+                } catch (Throwable e) {
+                    method = "UNKNOWN";
                 }
-                this.displayName = method + " " + path;
-            } else {
-                this.displayName = method + " " + (url.length() > 30 ? url.substring(0, 27) + "..." : url);
+                if (method == null) method = "UNKNOWN";
+
+                try {
+                    url = request.url();
+                } catch (Throwable e) {
+                    url = "";
+                }
+                if (url == null) url = "";
+
+                try {
+                    path = request.path();
+                } catch (Throwable e) {
+                    path = null;
+                }
             }
-        } catch (Exception e) {
-            String urlSafe = (url != null) ? url : "unknown";
-            this.displayName = method + " " + (urlSafe.length() > 30 ? urlSafe.substring(0, 27) + "..." : urlSafe);
+        } catch (Throwable e) {
+            // Safe guard against malformed requests
+        }
+
+        // Extract short URL path and build display name
+        if (path != null) {
+            if (path.length() > 30) {
+                path = path.substring(0, 27) + "...";
+            }
+            this.displayName = method + " " + path;
+        } else {
+            String urlSafe = (url.length() > 30) ? url.substring(0, 27) + "..." : url;
+            if (urlSafe.isEmpty()) {
+                this.displayName = method;
+            } else {
+                this.displayName = method + " " + urlSafe;
+            }
         }
     }
     
@@ -106,8 +132,19 @@ public class RequestNode {
         ));
         
         // Draw method badge
-        HttpRequest request = message.request();
-        String method = (request != null) ? request.method() : "UNKNOWN";
+        String method = "UNKNOWN";
+        if (isCustomNode) {
+            method = "NOTE";
+        } else {
+            try {
+                HttpRequest request = message.request();
+                if (request != null) {
+                    method = request.method();
+                }
+            } catch (Throwable e) {
+                method = "UNKNOWN";
+            }
+        }
         if (method == null) method = "UNKNOWN";
         
         Color methodColor = getMethodColor(method);
@@ -164,6 +201,8 @@ public class RequestNode {
                 return new Color(244, 67, 54);
             case "PATCH":
                 return new Color(156, 39, 176);
+            case "NOTE":
+                return new Color(0, 150, 136);
             default:
                 return new Color(158, 158, 158);
         }
@@ -188,7 +227,7 @@ public class RequestNode {
         Point indicatorPos = getNotesIndicatorPosition();
         
         // Create popup window
-        JWindow popup = new JWindow(getBurpFrame());
+        JWindow popup = new JWindow(api.userInterface().swingUtils().suiteFrame());
         popup.setLayout(new BorderLayout());
         
         // Create content panel
@@ -267,7 +306,7 @@ public class RequestNode {
     public void showEditDialog() {
         HttpRequest request = message.request();
         
-        JDialog dialog = new JDialog(getBurpFrame(), "Edit Request Node - " + displayName, true);
+        JDialog dialog = new JDialog(api.userInterface().swingUtils().suiteFrame(), "Edit Request Node - " + displayName, true);
         dialog.setLayout(new BorderLayout());
         
         JTabbedPane tabbedPane = new JTabbedPane();
@@ -311,17 +350,13 @@ public class RequestNode {
             new Font("Arial", Font.BOLD, 13)
         ));
         
-        JTextArea headersArea = new JTextArea();
-        headersArea.setEditable(false);
-        headersArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
-        headersArea.setBackground(new Color(250, 250, 250));
+        RawEditor headersEditor = api.userInterface().createRawEditor(EditorOptions.READ_ONLY);
         StringBuilder headersText = new StringBuilder();
         for (burp.api.montoya.http.message.HttpHeader header : request.headers()) {
             headersText.append(header.name()).append(": ").append(header.value()).append("\n");
         }
-        headersArea.setText(headersText.toString());
-        JScrollPane headersScroll = new JScrollPane(headersArea);
-        headersSection.add(headersScroll, BorderLayout.CENTER);
+        headersEditor.setContents(ByteArray.byteArray(headersText.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        headersSection.add(headersEditor.uiComponent(), BorderLayout.CENTER);
         
         infoPanel.add(headersSection, BorderLayout.CENTER);
         tabbedPane.addTab("Request Info", infoPanel);
@@ -331,19 +366,11 @@ public class RequestNode {
         bodyPanelTab.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         
         if (request.body().length() > 0) {
-            JTextArea bodyArea = new JTextArea();
-            bodyArea.setEditable(false);
-            bodyArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
-            bodyArea.setBackground(new Color(250, 250, 250));
-            bodyArea.setLineWrap(true);
-            bodyArea.setWrapStyleWord(true);
-            
-            String bodyText = request.body().toString();
-            bodyArea.setText(bodyText);
-            
-            JScrollPane bodyScroll = new JScrollPane(bodyArea);
+            RawEditor bodyEditor = api.userInterface().createRawEditor(EditorOptions.READ_ONLY);
+            bodyEditor.setContents(request.body());
+
             bodyPanelTab.add(new JLabel("Request Body (" + request.body().length() + " bytes):"), BorderLayout.NORTH);
-            bodyPanelTab.add(bodyScroll, BorderLayout.CENTER);
+            bodyPanelTab.add(bodyEditor.uiComponent(), BorderLayout.CENTER);
         } else {
             JLabel noBodyLabel = new JLabel("No request body", JLabel.CENTER);
             bodyPanelTab.add(noBodyLabel, BorderLayout.CENTER);
@@ -378,7 +405,7 @@ public class RequestNode {
         dialog.add(tabbedPane, BorderLayout.CENTER);
         dialog.add(buttonPanel, BorderLayout.SOUTH);
         dialog.setSize(700, 600);
-        dialog.setLocationRelativeTo(getBurpFrame());
+        dialog.setLocationRelativeTo(api.userInterface().swingUtils().suiteFrame());
         dialog.setVisible(true);
     }
     
@@ -404,15 +431,6 @@ public class RequestNode {
         return panel;
     }
     
-    private Frame getBurpFrame() {
-        for (Frame frame : Frame.getFrames()) {
-            if (frame.isVisible() && frame.getTitle().contains("Burp Suite")) {
-                return frame;
-            }
-        }
-        return null;
-    }
-
     public void addConnection(RequestNode node) {
         if (!connections.contains(node) && node != this) {
             connections.add(node);
@@ -434,9 +452,13 @@ public class RequestNode {
     public int getCenterX() { return x + NODE_WIDTH / 2; }
     public int getCenterY() { return y + NODE_HEIGHT / 2; }
     public HttpRequestResponse getMessage() { return message; }
+    public void setMessage(HttpRequestResponse message) { this.message = message; }
     public String getNotes() { return notes; }
     public void setNotes(String notes) { this.notes = notes; }
     public String getDisplayName() { return displayName; }
+    public void setDisplayName(String displayName) { this.displayName = displayName; }
+    public boolean isCustomNode() { return isCustomNode; }
+    public void setCustomNode(boolean isCustomNode) { this.isCustomNode = isCustomNode; }
     
     private String nodeId;
     public String getNodeId() {

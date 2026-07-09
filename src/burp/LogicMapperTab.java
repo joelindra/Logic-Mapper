@@ -20,18 +20,29 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import burp.api.montoya.http.message.responses.HttpResponse;
 
 public class LogicMapperTab {
-    
+
     private final MontoyaApi api;
     private final JPanel mainPanel;
     private final LogicMapperCanvas canvas;
     private final List<RequestNode> nodes;
     private JLabel statusLabel;
-    
+    private final ExecutorService ioExecutor;
+    private NodeDetailsPanel detailsPanel;
+
     public LogicMapperTab(MontoyaApi api) {
         this.api = api;
-        this.nodes = new ArrayList<>();
+        this.nodes = new CopyOnWriteArrayList<>();
+        this.ioExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "LogicMapper-IO");
+            t.setDaemon(true);
+            return t;
+        });
         
         // Create main panel
         mainPanel = new JPanel(new BorderLayout());
@@ -41,10 +52,35 @@ public class LogicMapperTab {
         mainPanel.add(toolbar, BorderLayout.NORTH);
         
         // Create canvas
-        canvas = new LogicMapperCanvas(nodes);
+        canvas = new LogicMapperCanvas(nodes, api, this);
         JScrollPane scrollPane = new JScrollPane(canvas);
         scrollPane.setBorder(BorderFactory.createEmptyBorder());
-        mainPanel.add(scrollPane, BorderLayout.CENTER);
+
+        // Create details sidebar panel
+        this.detailsPanel = new NodeDetailsPanel(api, canvas);
+
+        // Register selection listener on canvas
+        canvas.setSelectionListener(node -> {
+            this.detailsPanel.showNode(node);
+        });
+
+        // Create split pane
+        JSplitPane splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
+        splitPane.setLeftComponent(scrollPane);
+        splitPane.setRightComponent(detailsPanel);
+        splitPane.setResizeWeight(0.65);
+        splitPane.addHierarchyListener(new java.awt.event.HierarchyListener() {
+            @Override
+            public void hierarchyChanged(java.awt.event.HierarchyEvent e) {
+                if ((e.getChangeFlags() & java.awt.event.HierarchyEvent.SHOWING_CHANGED) != 0 && splitPane.isShowing()) {
+                    SwingUtilities.invokeLater(() -> splitPane.setDividerLocation(0.65));
+                    splitPane.removeHierarchyListener(this);
+                }
+            }
+        });
+        splitPane.setOneTouchExpandable(true);
+
+        mainPanel.add(splitPane, BorderLayout.CENTER);
         
         // Create status bar
         JPanel statusBar = createStatusBar();
@@ -79,20 +115,7 @@ public class LogicMapperTab {
         
         // Clear button
         JButton clearBtn = new JButton("Clear All");
-        clearBtn.addActionListener(e -> {
-            int result = JOptionPane.showConfirmDialog(
-                getBurpFrame(),
-                "Are you sure you want to clear all nodes?",
-                "Clear Logic Mapper",
-                JOptionPane.YES_NO_OPTION,
-                JOptionPane.WARNING_MESSAGE
-            );
-            if (result == JOptionPane.YES_OPTION) {
-                nodes.clear();
-                updateStatus();
-                canvas.repaint();
-            }
-        });
+        clearBtn.addActionListener(e -> clearAllNodes());
         toolbar.add(clearBtn);
         
         toolbar.addSeparator();
@@ -149,7 +172,8 @@ public class LogicMapperTab {
             
             nodes.add(newNode);
             updateStatus();
-            
+            canvas.setSelectedNode(newNode);
+
             canvas.revalidate();
             canvas.repaint();
             mainPanel.revalidate();
@@ -167,7 +191,7 @@ public class LogicMapperTab {
     }
     
     private void showHelpDialog() {
-        JDialog helpDialog = new JDialog(getBurpFrame(), "Logic Mapper - How To Use", true);
+        JDialog helpDialog = new JDialog(api.userInterface().swingUtils().suiteFrame(), "Logic Mapper - How To Use", true);
         helpDialog.setLayout(new BorderLayout());
         
         // Create content panel with scroll
@@ -265,7 +289,7 @@ public class LogicMapperTab {
         helpDialog.add(buttonPanel, BorderLayout.SOUTH);
         
         helpDialog.setSize(650, 600);
-        helpDialog.setLocationRelativeTo(getBurpFrame());
+        helpDialog.setLocationRelativeTo(api.userInterface().swingUtils().suiteFrame());
         helpDialog.setVisible(true);
     }
     
@@ -293,9 +317,28 @@ public class LogicMapperTab {
         parent.add(Box.createVerticalStrut(10));
     }
     
-    private void exportToJson() {
+    void clearAllNodes() {
+        int result = JOptionPane.showConfirmDialog(
+            api.userInterface().swingUtils().suiteFrame(),
+            "Are you sure you want to clear all nodes?",
+            "Clear Logic Mapper",
+            JOptionPane.YES_NO_OPTION,
+            JOptionPane.WARNING_MESSAGE
+        );
+        if (result == JOptionPane.YES_OPTION) {
+            nodes.clear();
+            updateStatus();
+            canvas.setSelectedNode(null);
+            canvas.repaint();
+        }
+    }
+
+    void exportToJson() {
+        if (detailsPanel != null) {
+            detailsPanel.saveCurrentNodeEdits();
+        }
         if (nodes.isEmpty()) {
-            JOptionPane.showMessageDialog(getBurpFrame(), 
+            JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                 "No nodes to export!", 
                 "Export", 
                 JOptionPane.INFORMATION_MESSAGE);
@@ -307,12 +350,12 @@ public class LogicMapperTab {
         fileChooser.setFileFilter(new FileNameExtensionFilter("JSON Files (*.json)", "json"));
         fileChooser.setSelectedFile(new java.io.File("logic_mapper_export.json"));
         
-        int result = fileChooser.showSaveDialog(getBurpFrame());
+        int result = fileChooser.showSaveDialog(api.userInterface().swingUtils().suiteFrame());
         if (result == JFileChooser.APPROVE_OPTION) {
             final File fileToSave = fileChooser.getSelectedFile();
             
             // Run export in background thread to avoid blocking UI
-            new Thread(() -> {
+            ioExecutor.submit(() -> {
                 try {
                     File file = fileToSave;
                     String filePath = file.getAbsolutePath();
@@ -345,6 +388,15 @@ public class LogicMapperTab {
                         nodeObj.add("headers", headersArray);
                         
                         nodeObj.addProperty("body", java.util.Base64.getEncoder().encodeToString(request.body().getBytes()));
+
+                        // Serialise response so import can reconstruct without live replay
+                        HttpResponse response = node.getMessage().response();
+                        if (response != null) {
+                            nodeObj.addProperty("responseRaw", java.util.Base64.getEncoder()
+                                .encodeToString(response.toByteArray().getBytes()));
+                        } else {
+                            nodeObj.addProperty("responseRaw", "");
+                        }
                         
                         JsonArray connectionsArray = new JsonArray();
                         for (String connId : node.getConnectionIds(nodes)) {
@@ -365,7 +417,7 @@ public class LogicMapperTab {
                     
                     final File finalFile = file;
                     SwingUtilities.invokeLater(() -> {
-                        JOptionPane.showMessageDialog(getBurpFrame(), 
+                        JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                             "Successfully exported " + nodes.size() + " nodes to:\n" + finalFile.getAbsolutePath(), 
                             "Export Success", 
                             JOptionPane.INFORMATION_MESSAGE);
@@ -375,7 +427,7 @@ public class LogicMapperTab {
                     
                 } catch (Exception ex) {
                     SwingUtilities.invokeLater(() -> {
-                        JOptionPane.showMessageDialog(getBurpFrame(), 
+                        JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                             "Error exporting: " + ex.getMessage(), 
                             "Export Error", 
                             JOptionPane.ERROR_MESSAGE);
@@ -383,25 +435,25 @@ public class LogicMapperTab {
                     api.logging().logToError("Logic Mapper export error: " + ex.getMessage());
                     ex.printStackTrace();
                 }
-            }).start();
+            });
         }
     }
-    
-    private void importFromJson() {
+
+    void importFromJson() {
         JFileChooser fileChooser = new JFileChooser();
         fileChooser.setDialogTitle("Import Logic Mapper from JSON");
         fileChooser.setFileFilter(new FileNameExtensionFilter("JSON Files (*.json)", "json"));
         
-        int result = fileChooser.showOpenDialog(getBurpFrame());
+        int result = fileChooser.showOpenDialog(api.userInterface().swingUtils().suiteFrame());
         if (result == JFileChooser.APPROVE_OPTION) {
             File selectedFile = fileChooser.getSelectedFile();
             // Run import in background thread to avoid blocking UI
-            new Thread(() -> {
+            ioExecutor.submit(() -> {
                 try {
                     importFromFile(selectedFile);
                 } catch (Exception e) {
                     SwingUtilities.invokeLater(() -> {
-                        JOptionPane.showMessageDialog(getBurpFrame(), 
+                        JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                             "Error importing: " + e.getMessage(), 
                             "Import Error", 
                             JOptionPane.ERROR_MESSAGE);
@@ -409,7 +461,7 @@ public class LogicMapperTab {
                     api.logging().logToError("Logic Mapper import error: " + e.getMessage());
                     e.printStackTrace();
                 }
-            }).start();
+            });
         }
     }
     
@@ -427,7 +479,7 @@ public class LogicMapperTab {
         JsonElement root = JsonParser.parseString(sb.toString());
         
         if (root == null || !root.isJsonObject()) {
-            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(getBurpFrame(), 
+            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                 "Invalid or empty JSON file!", 
                 "Import Error", 
                 JOptionPane.ERROR_MESSAGE));
@@ -438,7 +490,7 @@ public class LogicMapperTab {
         JsonArray nodesArray = rootObj.getAsJsonArray("nodes");
         
         if (nodesArray == null || nodesArray.isEmpty()) {
-            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(getBurpFrame(), 
+            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                 "No nodes found in JSON file!", 
                 "Import Error", 
                 JOptionPane.INFORMATION_MESSAGE));
@@ -448,7 +500,7 @@ public class LogicMapperTab {
         // Ask user: replace or append
         final int[] choice = new int[1];
         SwingUtilities.invokeAndWait(() -> {
-            choice[0] = JOptionPane.showConfirmDialog(getBurpFrame(),
+            choice[0] = JOptionPane.showConfirmDialog(api.userInterface().swingUtils().suiteFrame(),
                 "Do you want to replace existing nodes or append to them?\n\n" +
                 "Yes = Replace all existing nodes\n" +
                 "No = Append to existing nodes\n" +
@@ -504,14 +556,16 @@ public class LogicMapperTab {
                 
                 // Reconstruct HttpRequest
                 HttpRequest request = HttpRequest.httpRequestFromUrl(url).withMethod(method).withAddedHeaders(headers).withBody(body);
-                
-                // Make HTTP request to get a valid HttpRequestResponse.
-                HttpRequestResponse message = api.http().sendRequest(request);
-                
-                if (message == null) {
-                    api.logging().logToError("Logic Mapper: sendRequest returned null for: " + url);
-                    failCount[0]++;
-                    continue;
+
+                // Reconstruct HttpRequestResponse locally — no live network replay
+                String responseRaw = nodeData.has("responseRaw") ? nodeData.get("responseRaw").getAsString() : "";
+                HttpRequestResponse message;
+                if (!responseRaw.isEmpty()) {
+                    byte[] responseBytes = java.util.Base64.getDecoder().decode(responseRaw);
+                    HttpResponse response = HttpResponse.httpResponse(ByteArray.byteArray(responseBytes));
+                    message = HttpRequestResponse.httpRequestResponse(request, response);
+                } else {
+                    message = HttpRequestResponse.httpRequestResponse(request, null);
                 }
                 
                 RequestNode node = new RequestNode(message, api);
@@ -537,7 +591,7 @@ public class LogicMapperTab {
         }
         
         if (successCount[0] == 0) {
-            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(getBurpFrame(), 
+            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                 "Failed to import any nodes. Check error log for details.", 
                 "Import Failed", 
                 JOptionPane.ERROR_MESSAGE));
@@ -583,7 +637,7 @@ public class LogicMapperTab {
         final int messageType = failCount[0] > 0 ? JOptionPane.WARNING_MESSAGE : JOptionPane.INFORMATION_MESSAGE;
         
         SwingUtilities.invokeLater(() -> {
-            JOptionPane.showMessageDialog(getBurpFrame(), 
+            JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
                 finalMessage, 
                 "Import Success", 
                 messageType);
@@ -592,12 +646,7 @@ public class LogicMapperTab {
         api.logging().logToOutput("Logic Mapper: Imported " + successCount[0] + " nodes from " + file.getAbsolutePath());
     }
     
-    private Frame getBurpFrame() {
-        for (Frame frame : Frame.getFrames()) {
-            if (frame.isVisible() && frame.getTitle().contains("Burp Suite")) {
-                return frame;
-            }
-        }
-        return null;
+    public void shutdown() {
+        ioExecutor.shutdownNow();
     }
 }

@@ -28,7 +28,10 @@ public class BurpExtender implements BurpExtension {
         
         // Create Logic Mapper tab
         logicMapperTab = new LogicMapperTab(api);
-        
+
+        // Register unload handler to cleanly shut down background threads
+        api.extension().registerUnloadingHandler(() -> logicMapperTab.shutdown());
+
         // Add custom tab
         api.userInterface().registerSuiteTab(NAME, logicMapperTab.getUiComponent());
         
