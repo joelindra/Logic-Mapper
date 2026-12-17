@@ -1,0 +1,5 @@
+/target/
+*.lmap
+*.lmap.tmp
+*.lmap.history/
+logic_mapper_export*.json

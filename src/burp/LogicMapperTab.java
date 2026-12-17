@@ -1,652 +1,901 @@
 package burp;
 
-import burp.api.montoya.MontoyaApi;
-import burp.api.montoya.core.ByteArray;
-import burp.api.montoya.http.message.HttpRequestResponse;
-import burp.api.montoya.http.message.requests.HttpRequest;
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import static burp.Ui.*;
 
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.http.message.HttpRequestResponse;
+
+import java.awt.*;
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.List;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
+
+import javax.crypto.AEADBadTagException;
 import javax.swing.*;
 import javax.swing.filechooser.FileNameExtensionFilter;
-import java.awt.*;
-import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import burp.api.montoya.http.message.responses.HttpResponse;
 
 public class LogicMapperTab {
+    final MontoyaApi api;
+    Assessment project = new Assessment();
+    String selection;
+    boolean presentation, swim;
+    final LogicMapperCanvas canvas;
+    final NodeDetailsPanel details;
+    final ReviewPanel review;
+    private final JPanel main = new JPanel(new BorderLayout());
+    private final JLabel info = new JLabel();
+    private final JCheckBox lanes = new JCheckBox("Swimlanes"),
+            autoLink = new JCheckBox("Auto-link", true);
+    private final JButton privacy = button("Present", this::togglePresentation);
+    private final JPanel editing;
+    private final JSplitPane split;
+    private int divider = -1;
 
-    private final MontoyaApi api;
-    private final JPanel mainPanel;
-    private final LogicMapperCanvas canvas;
-    private final List<RequestNode> nodes;
-    private JLabel statusLabel;
-    private final ExecutorService ioExecutor;
-    private NodeDetailsPanel detailsPanel;
+    private record Edit(
+            String label, Assessment all, Map<String, RequestNode> changed, String selected) {}
+
+    final Workspace workspace;
+    final JPanel navigation = new JPanel(new BorderLayout());
+    final MiniMap mini;
+    private int lastDivider;
+    private boolean navigationWasVisible, inspectorWasVisible;
+    private final Deque<Edit> undo = new ArrayDeque<>(), redo = new ArrayDeque<>();
+    private final ExecutorService io =
+            Executors.newSingleThreadExecutor(
+                    r -> {
+                        Thread t = new Thread(r, "LogicMapper-IO");
+                        t.setDaemon(true);
+                        return t;
+                    });
+    private final javax.swing.Timer autosave = new javax.swing.Timer(1600, e -> save(false));
+    private ProjectStore store;
+    private boolean modified, closed, busy, saving, saveFailed, switching;
+    private long revision;
+    private String lastNote;
 
     public LogicMapperTab(MontoyaApi api) {
         this.api = api;
-        this.nodes = new CopyOnWriteArrayList<>();
-        this.ioExecutor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "LogicMapper-IO");
-            t.setDaemon(true);
-            return t;
-        });
-        
-        // Create main panel
-        mainPanel = new JPanel(new BorderLayout());
-        
-        // Create toolbar
-        JToolBar toolbar = createToolbar();
-        mainPanel.add(toolbar, BorderLayout.NORTH);
-        
-        // Create canvas
-        canvas = new LogicMapperCanvas(nodes, api, this);
-        JScrollPane scrollPane = new JScrollPane(canvas);
-        scrollPane.setBorder(BorderFactory.createEmptyBorder());
-
-        // Create details sidebar panel
-        this.detailsPanel = new NodeDetailsPanel(api, canvas);
-
-        // Register selection listener on canvas
-        canvas.setSelectionListener(node -> {
-            this.detailsPanel.showNode(node);
-        });
-
-        // Create split pane
-        JSplitPane splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
-        splitPane.setLeftComponent(scrollPane);
-        splitPane.setRightComponent(detailsPanel);
-        splitPane.setResizeWeight(0.65);
-        splitPane.addHierarchyListener(new java.awt.event.HierarchyListener() {
-            @Override
-            public void hierarchyChanged(java.awt.event.HierarchyEvent e) {
-                if ((e.getChangeFlags() & java.awt.event.HierarchyEvent.SHOWING_CHANGED) != 0 && splitPane.isShowing()) {
-                    SwingUtilities.invokeLater(() -> splitPane.setDividerLocation(0.65));
-                    splitPane.removeHierarchyListener(this);
-                }
-            }
-        });
-        splitPane.setOneTouchExpandable(true);
-
-        mainPanel.add(splitPane, BorderLayout.CENTER);
-        
-        // Create status bar
-        JPanel statusBar = createStatusBar();
-        mainPanel.add(statusBar, BorderLayout.SOUTH);
-    }
-    
-    private JToolBar createToolbar() {
-        JToolBar toolbar = new JToolBar();
-        toolbar.setFloatable(false);
-        
-        // Info label - using plain text with better formatting
-        JPanel infoPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 2));
-        infoPanel.setOpaque(false);
-        
-        JLabel titleLabel = new JLabel("Connection Controls:");
-        titleLabel.setFont(new Font("Arial", Font.BOLD, 11));
-        titleLabel.setForeground(new Color(80, 80, 80));
-        infoPanel.add(titleLabel);
-        
-        JLabel infoLabel = new JLabel("Ctrl+Click to connect | Shift+Click on line to delete | Right-click for menu");
-        infoLabel.setFont(new Font("Arial", Font.PLAIN, 11));
-        infoLabel.setForeground(new Color(100, 100, 100));
-        infoPanel.add(infoLabel);
-        
-        toolbar.add(infoPanel);
-        toolbar.addSeparator();
-        
-        // Help button
-        JButton helpBtn = new JButton("Help");
-        helpBtn.addActionListener(e -> showHelpDialog());
-        toolbar.add(helpBtn);
-        
-        // Clear button
-        JButton clearBtn = new JButton("Clear All");
-        clearBtn.addActionListener(e -> clearAllNodes());
-        toolbar.add(clearBtn);
-        
-        toolbar.addSeparator();
-        
-        // Export button
-        JButton exportBtn = new JButton("Export");
-        exportBtn.addActionListener(e -> exportToJson());
-        toolbar.add(exportBtn);
-        
-        // Import button
-        JButton importBtn = new JButton("Import");
-        importBtn.addActionListener(e -> importFromJson());
-        toolbar.add(importBtn);
-        
-        return toolbar;
-    }
-    
-    private JPanel createStatusBar() {
-        JPanel statusBar = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        statusBar.setBorder(BorderFactory.createLoweredBevelBorder());
-        
-        statusLabel = new JLabel("Ready");
-        statusBar.add(statusLabel);
-        
-        updateStatus();
-        
-        return statusBar;
-    }
-    
-    private void updateStatus() {
-        if (statusLabel != null) {
-            int count = nodes.size();
-            statusLabel.setText("Nodes: " + count);
-        }
-    }
-    
-    public void addRequest(HttpRequestResponse message) {
-        SwingUtilities.invokeLater(() -> {
-            // Create new node
-            RequestNode newNode = new RequestNode(message, api);
-            
-            // Position new node to the right of the last node
-            if (!nodes.isEmpty()) {
-                RequestNode lastNode = nodes.get(nodes.size() - 1);
-                newNode.setX(lastNode.getX() + 250);
-                newNode.setY(lastNode.getY());
-                
-                // Automatically connect to the previous node
-                lastNode.addConnection(newNode);
-            } else {
-                newNode.setX(50);
-                newNode.setY(100);
-            }
-            
-            nodes.add(newNode);
-            updateStatus();
-            canvas.setSelectedNode(newNode);
-
-            canvas.revalidate();
-            canvas.repaint();
-            mainPanel.revalidate();
-            mainPanel.repaint();
-            
-            // Show notification
-            HttpRequest req = message.request();
-            String url = (req != null && req.url() != null) ? req.url() : "unknown URL";
-            api.logging().logToOutput("Added request to Logic Mapper: " + url);
-        });
-    }
-    
-    public Component getUiComponent() {
-        return mainPanel;
-    }
-    
-    private void showHelpDialog() {
-        JDialog helpDialog = new JDialog(api.userInterface().swingUtils().suiteFrame(), "Logic Mapper - How To Use", true);
-        helpDialog.setLayout(new BorderLayout());
-        
-        // Create content panel with scroll
-        JPanel contentPanel = new JPanel();
-        contentPanel.setLayout(new BoxLayout(contentPanel, BoxLayout.Y_AXIS));
-        contentPanel.setBorder(BorderFactory.createEmptyBorder(20, 20, 20, 20));
-        
-        // Title
-        JLabel titleLabel = new JLabel("Logic Mapper - How To Use");
-        titleLabel.setFont(new Font("Arial", Font.BOLD, 18));
-        titleLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 20, 0));
-        contentPanel.add(titleLabel);
-        
-        // Section: Adding Requests
-        addSection(contentPanel, "Adding Requests to Logic Mapper", new String[]{
-            "1. In Proxy or Repeater tab, select one or more requests",
-            "2. Right-click on the selected request(s)",
-            "3. Choose \"Send to Logic Mapper\"",
-            "4. The request will appear as a node in the Logic Mapper tab",
-            "5. New requests are automatically connected to the previous request"
-        });
-        
-        // Section: Connecting Nodes
-        addSection(contentPanel, "Connecting Nodes", new String[]{
-            "Method 1 - Quick Connect (Ctrl+Click):",
-            "  • Ctrl+Click (or Cmd+Click on Mac) on the first node",
-            "    - Node will be highlighted",
-            "    - Visual line appears from node to mouse position",
-            "    - Small indicator circle appears on the first node",
-            "  • Release Ctrl and move mouse",
-            "    - Visual line follows the mouse",
-            "    - No need to hold Ctrl",
-            "  • Click on the second node",
-            "    - Connection is created automatically",
-            "    - Connection mode ends",
-            "  • (Optional) Click on empty space to cancel connection mode",
-            "",
-            "Method 2 - Context Menu:",
-            "  • Right-click on a node",
-            "  • Select \"Connect to...\"",
-            "  • Choose target node from submenu"
-        });
-        
-        // Section: Removing Connections
-        addSection(contentPanel, "Removing Connections", new String[]{
-            "Method 1 - Quick Delete:",
-            "  • Shift+Click on a connection line to delete it",
-            "",
-            "Method 2 - Context Menu:",
-            "  • Right-click on a connection line → \"Remove Connection\"",
-            "  • Or right-click on a node → \"Remove Connection to...\" → select target"
-        });
-        
-        // Section: Managing Nodes
-        addSection(contentPanel, "Managing Nodes", new String[]{
-            "• Drag: Click and drag a node to move it",
-            "• Edit Notes: Double-click a node to add/edit notes",
-            "• Delete: Right-click a node → \"Delete Node\"",
-            "• View Details: Double-click a node to see full request information"
-        });
-        
-        // Section: Export/Import
-        addSection(contentPanel, "Export & Import", new String[]{
-            "• Export: Click \"Export\" button to save your logic map as JSON",
-            "• Import: Click \"Import\" button to load a previously saved logic map",
-            "• Choose to replace existing nodes or append to them"
-        });
-        
-        // Section: Visual Indicators
-        addSection(contentPanel, "Visual Indicators", new String[]{
-            "• Node colors indicate HTTP methods:",
-            "  - GET: Green",
-            "  - POST: Blue",
-            "  - PUT: Orange",
-            "  - DELETE: Red",
-            "  - PATCH: Purple",
-            "• Yellow \"!\" indicator: Node has notes",
-            "• Blue arrows: Connections between nodes",
-            "• Red line when hovering: Connection is selected for deletion"
-        });
-        
-        // Scroll pane
-        JScrollPane scrollPane = new JScrollPane(contentPanel);
-        scrollPane.setBorder(BorderFactory.createEmptyBorder());
-        scrollPane.setPreferredSize(new Dimension(600, 500));
-        
-        // Close button
-        JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-        JButton closeBtn = new JButton("Close");
-        closeBtn.addActionListener(e -> helpDialog.dispose());
-        buttonPanel.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
-        buttonPanel.add(closeBtn);
-        
-        helpDialog.add(scrollPane, BorderLayout.CENTER);
-        helpDialog.add(buttonPanel, BorderLayout.SOUTH);
-        
-        helpDialog.setSize(650, 600);
-        helpDialog.setLocationRelativeTo(api.userInterface().swingUtils().suiteFrame());
-        helpDialog.setVisible(true);
-    }
-    
-    private void addSection(JPanel parent, String title, String[] items) {
-        // Section title
-        JLabel sectionTitle = new JLabel(title);
-        sectionTitle.setFont(new Font("Arial", Font.BOLD, 14));
-        sectionTitle.setForeground(new Color(70, 130, 180));
-        sectionTitle.setBorder(BorderFactory.createEmptyBorder(15, 0, 10, 0));
-        parent.add(sectionTitle);
-        
-        // Section items
-        for (String item : items) {
-            if (item.isEmpty()) {
-                parent.add(Box.createVerticalStrut(5));
-                continue;
-            }
-            
-            JLabel itemLabel = new JLabel(item);
-            itemLabel.setFont(new Font("Arial", Font.PLAIN, 12));
-            itemLabel.setBorder(BorderFactory.createEmptyBorder(2, 20, 2, 0));
-            parent.add(itemLabel);
-        }
-        
-        parent.add(Box.createVerticalStrut(10));
-    }
-    
-    void clearAllNodes() {
-        int result = JOptionPane.showConfirmDialog(
-            api.userInterface().swingUtils().suiteFrame(),
-            "Are you sure you want to clear all nodes?",
-            "Clear Logic Mapper",
-            JOptionPane.YES_NO_OPTION,
-            JOptionPane.WARNING_MESSAGE
-        );
-        if (result == JOptionPane.YES_OPTION) {
-            nodes.clear();
-            updateStatus();
-            canvas.setSelectedNode(null);
-            canvas.repaint();
-        }
-    }
-
-    void exportToJson() {
-        if (detailsPanel != null) {
-            detailsPanel.saveCurrentNodeEdits();
-        }
-        if (nodes.isEmpty()) {
-            JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                "No nodes to export!", 
-                "Export", 
-                JOptionPane.INFORMATION_MESSAGE);
-            return;
-        }
-        
-        JFileChooser fileChooser = new JFileChooser();
-        fileChooser.setDialogTitle("Export Logic Mapper to JSON");
-        fileChooser.setFileFilter(new FileNameExtensionFilter("JSON Files (*.json)", "json"));
-        fileChooser.setSelectedFile(new java.io.File("logic_mapper_export.json"));
-        
-        int result = fileChooser.showSaveDialog(api.userInterface().swingUtils().suiteFrame());
-        if (result == JFileChooser.APPROVE_OPTION) {
-            final File fileToSave = fileChooser.getSelectedFile();
-            
-            // Run export in background thread to avoid blocking UI
-            ioExecutor.submit(() -> {
-                try {
-                    File file = fileToSave;
-                    String filePath = file.getAbsolutePath();
-                    if (!filePath.toLowerCase().endsWith(".json")) {
-                        file = new File(filePath + ".json");
+        autosave.setRepeats(false);
+        canvas = new LogicMapperCanvas(this);
+        review = new ReviewPanel(this);
+        details = new NodeDetailsPanel(this);
+        JScrollPane scroll = new JScrollPane(canvas);
+        mini = new MiniMap(canvas, scroll.getViewport());
+        workspace = new Workspace(this);
+        split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, scroll, details);
+        split.setResizeWeight(.62);
+        split.setOneTouchExpandable(true);
+        split.setDividerLocation(720);
+        details.setMinimumSize(new Dimension(250, 0));
+        JButton file = new JButton("Project ▾");
+        file.addActionListener(e -> fileMenu().show(file, 0, file.getHeight()));
+        JButton layers = new JButton("Layers ▾");
+        layers.addActionListener(
+                e -> {
+                    JPopupMenu menu = new JPopupMenu();
+                    for (int i = 0; i < canvas.visible.length; i++) {
+                        int j = i;
+                        JCheckBoxMenuItem m =
+                                new JCheckBoxMenuItem(
+                                        LogicMapperCanvas.LAYERS[i], canvas.visible[i]);
+                        m.addActionListener(
+                                a -> {
+                                    canvas.visible[j] = m.isSelected();
+                                    canvas.repaint();
+                                });
+                        menu.add(m);
                     }
-                    
-                    Gson gson = new GsonBuilder().setPrettyPrinting().create();
-                    
-                    JsonObject root = new JsonObject();
-                    root.addProperty("version", BurpExtender.VERSION);
-                    
-                    JsonArray nodesArray = new JsonArray();
-                    for (RequestNode node : nodes) {
-                        JsonObject nodeObj = new JsonObject();
-                        nodeObj.addProperty("id", node.getNodeId());
-                        nodeObj.addProperty("x", node.getX());
-                        nodeObj.addProperty("y", node.getY());
-                        nodeObj.addProperty("notes", node.getNotes() != null ? node.getNotes() : "");
-                        nodeObj.addProperty("displayName", node.getDisplayName());
-                        
-                        HttpRequest request = node.getMessage().request();
-                        nodeObj.addProperty("method", request.method());
-                        nodeObj.addProperty("url", request.url());
-                        
-                        JsonArray headersArray = new JsonArray();
-                        for (burp.api.montoya.http.message.HttpHeader header : request.headers()) {
-                            headersArray.add(header.name() + ": " + header.value());
-                        }
-                        nodeObj.add("headers", headersArray);
-                        
-                        nodeObj.addProperty("body", java.util.Base64.getEncoder().encodeToString(request.body().getBytes()));
-
-                        // Serialise response so import can reconstruct without live replay
-                        HttpResponse response = node.getMessage().response();
-                        if (response != null) {
-                            nodeObj.addProperty("responseRaw", java.util.Base64.getEncoder()
-                                .encodeToString(response.toByteArray().getBytes()));
-                        } else {
-                            nodeObj.addProperty("responseRaw", "");
-                        }
-                        
-                        JsonArray connectionsArray = new JsonArray();
-                        for (String connId : node.getConnectionIds(nodes)) {
-                            connectionsArray.add(connId);
-                        }
-                        nodeObj.add("connections", connectionsArray);
-                        
-                        nodesArray.add(nodeObj);
-                    }
-                    root.add("nodes", nodesArray);
-                    
-                    String jsonString = gson.toJson(root);
-                    
-                    // Write to file
-                    try (FileWriter writer = new FileWriter(file, StandardCharsets.UTF_8)) {
-                        writer.write(jsonString);
-                    }
-                    
-                    final File finalFile = file;
-                    SwingUtilities.invokeLater(() -> {
-                        JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                            "Successfully exported " + nodes.size() + " nodes to:\n" + finalFile.getAbsolutePath(), 
-                            "Export Success", 
-                            JOptionPane.INFORMATION_MESSAGE);
-                    });
-                    
-                    api.logging().logToOutput("Logic Mapper: Exported " + nodes.size() + " nodes to " + file.getAbsolutePath());
-                    
-                } catch (Exception ex) {
-                    SwingUtilities.invokeLater(() -> {
-                        JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                            "Error exporting: " + ex.getMessage(), 
-                            "Export Error", 
-                            JOptionPane.ERROR_MESSAGE);
-                    });
-                    api.logging().logToError("Logic Mapper export error: " + ex.getMessage());
-                    ex.printStackTrace();
-                }
-            });
-        }
-    }
-
-    void importFromJson() {
-        JFileChooser fileChooser = new JFileChooser();
-        fileChooser.setDialogTitle("Import Logic Mapper from JSON");
-        fileChooser.setFileFilter(new FileNameExtensionFilter("JSON Files (*.json)", "json"));
-        
-        int result = fileChooser.showOpenDialog(api.userInterface().swingUtils().suiteFrame());
-        if (result == JFileChooser.APPROVE_OPTION) {
-            File selectedFile = fileChooser.getSelectedFile();
-            // Run import in background thread to avoid blocking UI
-            ioExecutor.submit(() -> {
-                try {
-                    importFromFile(selectedFile);
-                } catch (Exception e) {
-                    SwingUtilities.invokeLater(() -> {
-                        JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                            "Error importing: " + e.getMessage(), 
-                            "Import Error", 
-                            JOptionPane.ERROR_MESSAGE);
-                    });
-                    api.logging().logToError("Logic Mapper import error: " + e.getMessage());
-                    e.printStackTrace();
-                }
-            });
-        }
-    }
-    
-    private void importFromFile(File file) throws IOException, InterruptedException, java.lang.reflect.InvocationTargetException {
-        // Read JSON file
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line);
-            }
-        }
-        
-        JsonElement root = JsonParser.parseString(sb.toString());
-        
-        if (root == null || !root.isJsonObject()) {
-            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                "Invalid or empty JSON file!", 
-                "Import Error", 
-                JOptionPane.ERROR_MESSAGE));
-            return;
-        }
-        
-        JsonObject rootObj = root.getAsJsonObject();
-        JsonArray nodesArray = rootObj.getAsJsonArray("nodes");
-        
-        if (nodesArray == null || nodesArray.isEmpty()) {
-            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                "No nodes found in JSON file!", 
-                "Import Error", 
-                JOptionPane.INFORMATION_MESSAGE));
-            return;
-        }
-        
-        // Ask user: replace or append
-        final int[] choice = new int[1];
-        SwingUtilities.invokeAndWait(() -> {
-            choice[0] = JOptionPane.showConfirmDialog(api.userInterface().swingUtils().suiteFrame(),
-                "Do you want to replace existing nodes or append to them?\n\n" +
-                "Yes = Replace all existing nodes\n" +
-                "No = Append to existing nodes\n" +
-                "Cancel = Abort import",
-                "Import Options",
-                JOptionPane.YES_NO_CANCEL_OPTION,
-                JOptionPane.QUESTION_MESSAGE);
-        });
-        
-        if (choice[0] == JOptionPane.CANCEL_OPTION) {
-            return;
-        }
-        
-        if (choice[0] == JOptionPane.YES_OPTION) {
-            // Replace
-            nodes.clear();
-        }
-        // else: append (NO_OPTION)
-        
-        // Create nodes from data
-        Map<String, RequestNode> nodeMap = new HashMap<>();
-        List<JsonObject> nodeDataList = new ArrayList<>();
-        for (JsonElement el : nodesArray) {
-            if (el.isJsonObject()) {
-                nodeDataList.add(el.getAsJsonObject());
-            }
-        }
-        
-        // Counters for import status
-        final int[] successCount = {0};
-        final int[] failCount = {0};
-        
-        // First pass: create all nodes
-        for (JsonObject nodeData : nodeDataList) {
-            try {
-                String method = nodeData.get("method").getAsString();
-                String url = nodeData.get("url").getAsString();
-                String bodyBase64 = nodeData.get("body").getAsString();
-                byte[] bodyBytes = java.util.Base64.getDecoder().decode(bodyBase64);
-                ByteArray body = ByteArray.byteArray(bodyBytes);
-                
-                List<burp.api.montoya.http.message.HttpHeader> headers = new ArrayList<>();
-                JsonArray headersArray = nodeData.getAsJsonArray("headers");
-                if (headersArray != null) {
-                    for (JsonElement h : headersArray) {
-                        String hStr = h.getAsString();
-                        int colon = hStr.indexOf(":");
-                        if (colon > 0) {
-                            headers.add(burp.api.montoya.http.message.HttpHeader.httpHeader(hStr.substring(0, colon).trim(), hStr.substring(colon + 1).trim()));
-                        }
-                    }
-                }
-                
-                // Reconstruct HttpRequest
-                HttpRequest request = HttpRequest.httpRequestFromUrl(url).withMethod(method).withAddedHeaders(headers).withBody(body);
-
-                // Reconstruct HttpRequestResponse locally — no live network replay
-                String responseRaw = nodeData.has("responseRaw") ? nodeData.get("responseRaw").getAsString() : "";
-                HttpRequestResponse message;
-                if (!responseRaw.isEmpty()) {
-                    byte[] responseBytes = java.util.Base64.getDecoder().decode(responseRaw);
-                    HttpResponse response = HttpResponse.httpResponse(ByteArray.byteArray(responseBytes));
-                    message = HttpRequestResponse.httpRequestResponse(request, response);
-                } else {
-                    message = HttpRequestResponse.httpRequestResponse(request, null);
-                }
-                
-                RequestNode node = new RequestNode(message, api);
-                node.setX(nodeData.get("x").getAsInt());
-                node.setY(nodeData.get("y").getAsInt());
-                node.setNotes(nodeData.get("notes").getAsString());
-                node.setNodeId(nodeData.get("id").getAsString());
-                
-                nodeMap.put(node.getNodeId(), node);
-                SwingUtilities.invokeLater(() -> {
-                    nodes.add(node);
-                    canvas.repaint();
+                    menu.show(layers, 0, layers.getHeight());
                 });
-                successCount[0]++;
-                
-                api.logging().logToOutput("Logic Mapper: Imported node: " + nodeData.get("displayName").getAsString() + " at (" + nodeData.get("x").getAsInt() + ", " + nodeData.get("y").getAsInt() + ")");
-                
-            } catch (Exception e) {
-                api.logging().logToError("Logic Mapper: Error creating node from import: " + e.getMessage());
-                e.printStackTrace();
-                failCount[0]++;
-            }
+        lanes.addActionListener(
+                e -> {
+                    swim = lanes.isSelected();
+                    canvas.layoutMap();
+                    if (selected() != null) canvas.focus(selected());
+                });
+        editing =
+                row(
+                        button(
+                                "☰",
+                                () -> {
+                                    navigation.setVisible(!navigation.isVisible());
+                                    main.revalidate();
+                                }),
+                        file,
+                        button("Search", () -> workspace.search("All")),
+                        button("Save", () -> save(true)),
+                        button("+ Note", () -> note(null)),
+                        autoLink,
+                        button("Undo", () -> history(undo, redo)),
+                        button("Redo", () -> history(redo, undo)),
+                        button("Arrange", canvas::arrange),
+                        button("Selection ▾", canvas::selectionMenu),
+                        button("Inspector", this::toggleInspector));
+        // Reserve space for three significant digits at the smallest supported Fit scale.
+        JButton zoomLevel = button("0.000000%", () -> canvas.setZoom(1, null));
+        zoomLevel.setToolTipText("Reset zoom to 100%");
+        zoomLevel.setPreferredSize(zoomLevel.getPreferredSize());
+        zoomLevel.setText(zoomLabel());
+        canvas.addPropertyChangeListener("zoom", e -> zoomLevel.setText(zoomLabel()));
+        JPanel view =
+                row(
+                        privacy,
+                        button("Fit", canvas::fit),
+                        button(
+                                "Focus",
+                                () -> {
+                                    if (selected() != null) canvas.focus(selected());
+                                }),
+                        button(
+                                "Minimap",
+                                () -> {
+                                    if (presentation) return;
+                                    mini.setVisible(!navigation.isVisible() || !mini.isVisible());
+                                    navigation.setVisible(true);
+                                    main.revalidate();
+                                }),
+                        lanes,
+                        layers,
+                        button("−", () -> canvas.setZoom(canvas.getZoom() / 1.2, null)),
+                        zoomLevel,
+                        button("+", () -> canvas.setZoom(canvas.getZoom() * 1.2, null)));
+        JPanel top = new JPanel(new BorderLayout());
+        top.add(editing, BorderLayout.NORTH);
+        top.add(view, BorderLayout.SOUTH);
+        main.add(top, BorderLayout.NORTH);
+        main.add(split, BorderLayout.CENTER);
+        navigation.add(workspace.sidebar());
+        navigation.add(mini, BorderLayout.SOUTH);
+        main.add(navigation, BorderLayout.WEST);
+        for (String shortcut : List.of("ctrl K", "meta K"))
+            main.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+                    .put(KeyStroke.getKeyStroke(shortcut), "find");
+        main.getActionMap()
+                .put(
+                        "find",
+                        new AbstractAction() {
+                            public void actionPerformed(java.awt.event.ActionEvent e) {
+                                if (!presentation) workspace.search("All");
+                            }
+                        });
+        info.putClientProperty("html.disable", true);
+        info.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 5));
+        main.add(info, BorderLayout.SOUTH);
+        main.addHierarchyListener(
+                e -> {
+                    if (main.isShowing() && divider == -1) {
+                        divider = 0;
+                        SwingUtilities.invokeLater(() -> split.setDividerLocation(.60));
+                    }
+                });
+        refresh();
+    }
+
+    void manualLayout() {
+        if (swim) lanes.doClick();
+    }
+
+    void toggleInspector() {
+        if (split.getRightComponent() == null) {
+            split.setRightComponent(details);
+            split.setDividerSize(UIManager.getInt("SplitPane.dividerSize"));
+            split.setDividerLocation(lastDivider > 0 ? lastDivider : split.getWidth() * 3 / 5);
+        } else {
+            lastDivider = split.getDividerLocation();
+            split.setRightComponent(null);
+            split.setDividerSize(0);
         }
-        
-        if (successCount[0] == 0) {
-            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                "Failed to import any nodes. Check error log for details.", 
-                "Import Failed", 
-                JOptionPane.ERROR_MESSAGE));
+    }
+
+    private void showInspector() {
+        if (split.getRightComponent() == null) toggleInspector();
+        int width = split.getWidth();
+        if (width > 0 && split.getDividerLocation() + split.getDividerSize() >= width - 8)
+            split.setDividerLocation(.60);
+    }
+
+    void locate(RequestNode n, String type, String key) {
+        if (n == null || presentation) return;
+        canvas.multi.clear();
+        canvas.expand(n);
+        showInspector();
+        select(n);
+        details.reveal(type, key);
+        canvas.focus(n);
+    }
+
+    private String zoomLabel() {
+        double percent = canvas.getZoom() * 100;
+        if (percent >= 10) return Math.round(percent) + "%";
+        return BigDecimal.valueOf(percent).round(new MathContext(3)).stripTrailingZeros()
+                        .toPlainString()
+                + "%";
+    }
+
+    public Component getUiComponent() {
+        return main;
+    }
+
+    private void action(JPopupMenu menu, String text, Runnable r) {
+        JMenuItem item = new JMenuItem(text);
+        item.addActionListener(e -> r.run());
+        menu.add(item);
+    }
+
+    private JPopupMenu fileMenu() {
+        JPopupMenu m = new JPopupMenu();
+        action(m, "Engagement details…", () -> metadata(project, false));
+        action(m, "New engagement…", () -> switchProject(() -> metadata(new Assessment(), true)));
+        action(m, "Open encrypted project…", this::open);
+        action(m, "Recover backup…", () -> switchProject(() -> chooseProject(true)));
+        action(m, "Version history…", this::versions);
+        action(m, "Save as encrypted project…", this::saveAs);
+        action(m, "Import v1 JSON…", this::legacy);
+        action(m, "Export JSON…", this::exportJson);
+        action(m, "Open v2 / v3 JSON…", this::openJson);
+        action(m, "Open fictional demo…", () -> switchProject(this::openDemo));
+        m.addSeparator();
+        action(
+                m,
+                "Clear map & findings",
+                () -> {
+                    if (yes(main, "Remove all steps, evidence and findings from this engagement?"))
+                        change(
+                                () -> {
+                                    project.nodes.clear();
+                                    project.findings.clear();
+                                    project.annotations.clear();
+                                    project.folded.clear();
+                                    selection = null;
+                                });
+                });
+        action(
+                m,
+                "Help",
+                () ->
+                        JOptionPane.showMessageDialog(
+                                main,
+                                "Send to Logic Mapper from Burp, or add a note.\n"
+                                    + "Ctrl/Cmd + click then click a target to connect. Esc"
+                                    + " cancels.\n"
+                                    + "Double-click a step or line to edit. Shift + click a line to"
+                                    + " remove it.\n"
+                                    + "Dashed lines are assumptions. Swimlanes preserve your manual"
+                                    + " layout.\n"
+                                    + "Ctrl + wheel zooms. Space + drag pans. Ctrl/Cmd + K opens"
+                                    + " search.\n"
+                                    + "Shift + click steps or drag a selection box. Selection"
+                                    + " groups, locks or bookmarks them.\n"
+                                    + "Fit shows all steps. Arrange creates an undoable layout."
+                                    + " Delete removes an unlinked step.\n"
+                                    + "Save as .lmap to enable encrypted autosave and version"
+                                    + " history. Save before unloading.\n"
+                                    + "Present hides raw text in this tab only. Reports default to"
+                                    + " anonymous summaries.",
+                                "Logic Mapper v" + BurpExtender.VERSION,
+                                JOptionPane.INFORMATION_MESSAGE));
+        return m;
+    }
+
+    void openDemo() {
+        install(ExampleProject.create(), null);
+        if (!swim) lanes.doClick();
+        select(project.nodes.get(1));
+        details.showRules();
+        canvas.fit();
+    }
+
+    private void metadata(Assessment a, boolean fresh) {
+        Form f = new Form();
+        var name = f.line("Engagement", a.name);
+        var client = f.line("Client", a.client);
+        var scope = f.area("Scope & limits", a.scope);
+        var env = f.line("Environment", a.environment);
+        var build = f.line("Build", a.build);
+        var reviewer = f.line("Reviewer", a.reviewer);
+        if (!f.ok(main, "Engagement details")) return;
+        if (name.getText().isBlank()) {
+            error(main, "Enter an engagement name.");
             return;
         }
-        
-        if (failCount[0] > 0) {
-            api.logging().logToOutput("Logic Mapper: Imported " + successCount[0] + " nodes successfully, " + failCount[0] + " failed");
-        }
-        
-        // Second pass: restore connections
-        SwingUtilities.invokeLater(() -> {
-            for (JsonObject nodeData : nodeDataList) {
-                RequestNode source = nodeMap.get(nodeData.get("id").getAsString());
-                if (source != null && nodeData.has("connections")) {
-                    JsonArray connectionsArray = nodeData.getAsJsonArray("connections");
-                    if (connectionsArray != null) {
-                        for (JsonElement connIdEl : connectionsArray) {
-                            RequestNode target = nodeMap.get(connIdEl.getAsString());
-                            if (target != null) {
-                                source.addConnection(target);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        
-        // Update UI on EDT - ensure it happens
-        SwingUtilities.invokeLater(() -> {
-            api.logging().logToOutput("Logic Mapper: Updating UI - nodes count: " + nodes.size());
-            updateStatus();
-            canvas.revalidate();
-            canvas.repaint();
-            mainPanel.revalidate();
-            mainPanel.repaint();
-            api.logging().logToOutput("Logic Mapper: UI update complete");
-        });
-        
-        final String message = "Successfully imported " + successCount[0] + " node(s)!";
-        final String finalMessage = failCount[0] > 0 ? 
-            message + "\n" + failCount[0] + " node(s) failed to import." : message;
-        final int messageType = failCount[0] > 0 ? JOptionPane.WARNING_MESSAGE : JOptionPane.INFORMATION_MESSAGE;
-        
-        SwingUtilities.invokeLater(() -> {
-            JOptionPane.showMessageDialog(api.userInterface().swingUtils().suiteFrame(), 
-                finalMessage, 
-                "Import Success", 
-                messageType);
-        });
-        
-        api.logging().logToOutput("Logic Mapper: Imported " + successCount[0] + " nodes from " + file.getAbsolutePath());
+        Runnable edit =
+                () -> {
+                    a.name = name.getText();
+                    a.client = client.getText();
+                    a.scope = scope.getText();
+                    a.environment = env.getText();
+                    a.build = build.getText();
+                    a.reviewer = reviewer.getText();
+                };
+        if (fresh) {
+            edit.run();
+            install(a, null);
+            dirty();
+        } else change("Engagement details", edit);
     }
-    
+
+    private void togglePresentation() {
+        presentation = !presentation;
+        canvas.reset();
+        select(null);
+        editing.setVisible(!presentation);
+        if (presentation) {
+            navigationWasVisible = navigation.isVisible();
+            inspectorWasVisible = split.getRightComponent() != null;
+        }
+        navigation.setVisible(!presentation && navigationWasVisible);
+        canvas.multi.clear();
+        if (presentation) {
+            divider = split.getDividerLocation();
+            split.setRightComponent(null);
+            split.setDividerSize(0);
+        } else if (inspectorWasVisible) {
+            split.setRightComponent(details);
+            split.setDividerSize(UIManager.getInt("SplitPane.dividerSize"));
+            split.setDividerLocation(divider);
+        }
+        privacy.setText(presentation ? "Exit presentation" : "Present");
+        status();
+        main.revalidate();
+        main.repaint();
+    }
+
+    RequestNode selected() {
+        return project.node(selection);
+    }
+
+    void select(RequestNode n) {
+        lastNote = null;
+        selection = n == null ? null : n.id;
+        details.showNode(n);
+        canvas.repaint();
+    }
+
+    void refresh() {
+        project.reindex();
+        canvas.reset();
+        canvas.layoutMap();
+        select(selected());
+        status();
+    }
+
+    private Edit captureEdit(String label, Collection<String> keys) {
+        if (keys == null) return new Edit(label, project.copy(), null, selection);
+        Map<String, RequestNode> copy = new HashMap<>();
+        for (String key : keys) {
+            RequestNode n = project.node(key);
+            if (n != null) copy.put(key, n.copy());
+        }
+        return new Edit(label, null, copy, selection);
+    }
+
+    void checkpoint(String label, Collection<String> keys) {
+        lastNote = null;
+        undo.push(captureEdit(label, keys));
+        if (undo.size() > 40) undo.removeLast();
+        redo.clear();
+        log(label);
+    }
+
+    void log(String label) {
+        project.events.add(new Assessment.Event(java.time.Instant.now().toString(), label));
+        if (project.events.size() > 1000) project.events.remove(0);
+    }
+
+    void change(Runnable update) {
+        change("Edit assessment", null, update);
+    }
+
+    void change(String label, Runnable update) {
+        change(label, null, update);
+    }
+
+    void change(String label, Collection<String> keys, Runnable update) {
+        if (presentation || busy || closed) return;
+        checkpoint(label, keys);
+        update.run();
+        dirty();
+        refresh();
+    }
+
+    void noteChanged(RequestNode n, String value) {
+        if (!n.id.equals(lastNote)) checkpoint("Edit notes · " + n.title, List.of(n.id));
+        lastNote = n.id;
+        n.notes = value;
+        dirty();
+        canvas.repaint();
+    }
+
+    private void history(Deque<Edit> from, Deque<Edit> to) {
+        if (from.isEmpty() || presentation) return;
+        Edit e = from.pop();
+        to.push(captureEdit(e.label, e.changed == null ? null : e.changed.keySet()));
+        if (e.all != null) {
+            e.all.events = new ArrayList<>(project.events);
+            project = e.all;
+        } else project.nodes.replaceAll(n -> e.changed.getOrDefault(n.id, n));
+        selection = e.selected;
+        log((from == undo ? "Undo · " : "Redo · ") + e.label);
+        dirty();
+        refresh();
+    }
+
+    List<String> historyLabels() {
+        return undo.stream().map(Edit::label).toList();
+    }
+
+    void undoThrough(int index) {
+        for (int i = 0; i <= index; i++) history(undo, redo);
+    }
+
+    void dirty() {
+        modified = true;
+        revision++;
+        status();
+        scheduleSave();
+    }
+
+    private void scheduleSave() {
+        if (modified && store != null && !closed && !saveFailed && !switching && !busy)
+            autosave.restart();
+    }
+
+    void status() {
+        String summary =
+                project.nodes.size()
+                        + (project.nodes.size() == 1 ? " step" : " steps")
+                        + "    ·    Reviewed "
+                        + project.coverage().label()
+                        + "    ·    "
+                        + project.findings.size()
+                        + (project.findings.size() == 1 ? " finding" : " findings");
+        String saved =
+                store == null
+                        ? "Save .lmap to enable autosave"
+                        : saving
+                                ? "Saving…"
+                                : saveFailed
+                                        ? "Save failed · autosave paused · Save or Save as"
+                                        : modified ? "Unsaved changes" : "Saved · autosave on";
+        info.setText(
+                presentation
+                        ? "Presentation    ·    " + summary
+                        : project.name + "    /    " + summary + "    /    " + saved);
+    }
+
+    private void place(RequestNode n) {
+        if (!project.nodes.isEmpty()) {
+            RequestNode last = project.nodes.get(project.nodes.size() - 1);
+            n.x = RequestNode.coordinate(last.x + LogicMapperCanvas.W + LogicMapperCanvas.GAP);
+            n.y = last.y;
+        }
+        n.environment = project.environment;
+        project.nodes.add(n);
+        canvas.multi.clear();
+        selection = n.id;
+    }
+
+    void note(Point p) {
+        if (presentation || busy || closed) return;
+        RequestNode n = new RequestNode();
+        n.confidence = "Documented";
+        change(
+                "Add note",
+                () -> {
+                    place(n);
+                    if (p != null && !swim) {
+                        n.x = RequestNode.coordinate(Math.max(10L, (long) p.x - 110));
+                        n.y = RequestNode.coordinate(Math.max(10L, (long) p.y - 60));
+                    }
+                });
+        showInspector();
+        canvas.focus(n);
+        details.notes();
+    }
+
+    void delete(RequestNode n) {
+        if (!project.linked(n).isEmpty()) {
+            error(main, "Unlink this step from its findings first.");
+            return;
+        }
+        if (!n.evidence.isEmpty() && !yes(main, "Remove this step and all its evidence?")) return;
+        change("Remove step · " + n.title, () -> project.remove(n));
+    }
+
+    public void addRequest(HttpRequestResponse value) {
+        addRequests(List.of(value));
+    }
+
+    public void addRequests(List<HttpRequestResponse> values) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> addRequests(values));
+            return;
+        }
+        if (presentation || busy || closed) {
+            error(main, "Finish the active operation or exit presentation first.");
+            return;
+        }
+        if (values.isEmpty()) return;
+        if (values.size() > 1) {
+            runIO(() -> capture(values), this::append);
+        } else {
+            try {
+                append(capture(values));
+            } catch (Exception ex) {
+                error(main, "Could not capture the selected message.");
+            }
+        }
+    }
+
+    static List<RequestNode> capture(List<HttpRequestResponse> values) {
+        List<RequestNode> incoming = new ArrayList<>();
+        for (HttpRequestResponse pair : values) {
+            RequestNode n = new RequestNode();
+            n.title = pair.request().method() + " " + pair.request().path().split("\\?", 2)[0];
+            n.evidence.add(Evidence.capture(pair, "Original", "Captured from Burp"));
+            incoming.add(n);
+        }
+        return incoming;
+    }
+
+    private void append(List<RequestNode> incoming) {
+        change(
+                "Add " + incoming.size() + " HTTP records",
+                () -> {
+                    for (RequestNode n : incoming) {
+                        RequestNode prev =
+                                project.nodes.isEmpty()
+                                        ? null
+                                        : project.nodes.get(project.nodes.size() - 1);
+                        place(n);
+                        if (autoLink.isSelected() && prev != null) prev.connect(n, "", "Assumed");
+                    }
+                });
+        SwingUtilities.invokeLater(
+                () -> {
+                    if (selected() != null) canvas.focus(selected());
+                });
+    }
+
+    // Swing modal dialogs keep dispatching timer events, even while a decision is pending.
+    private void switchProject(Runnable transition) {
+        switching = true;
+        autosave.stop();
+        try {
+            if (!modified || yes(main, "Discard unsaved changes and switch engagements?"))
+                transition.run();
+        } finally {
+            switching = false;
+            scheduleSave();
+        }
+    }
+
+    void install(Assessment a, ProjectStore next) {
+        autosave.stop();
+        if (store != null) io.execute(store::destroy);
+        project = a;
+        store = next;
+        revision++;
+        modified = false;
+        saving = false;
+        saveFailed = false;
+        undo.clear();
+        redo.clear();
+        selection = null;
+        swim = false;
+        lanes.setSelected(false);
+        Arrays.fill(canvas.visible, true);
+        canvas.multi.clear();
+        canvas.resetProjectZoom();
+        refresh();
+        if (project.nodes.isEmpty()) canvas.scrollRectToVisible(new Rectangle(0, 0, 1, 1));
+        else canvas.fit();
+    }
+
+    Path choose(String title, String ext, boolean save) {
+        JFileChooser c = new JFileChooser();
+        c.setDialogTitle(title);
+        c.setFileFilter(new FileNameExtensionFilter(ext.toUpperCase(Locale.ROOT) + " files", ext));
+        int r = save ? c.showSaveDialog(main) : c.showOpenDialog(main);
+        if (r != JFileChooser.APPROVE_OPTION) return null;
+        Path path = c.getSelectedFile().toPath();
+        if (save && !path.toString().toLowerCase(Locale.ROOT).endsWith("." + ext))
+            path = Path.of(path + "." + ext);
+        if (save && Files.exists(path) && !yes(main, "Replace the selected file?")) return null;
+        return path;
+    }
+
+    private char[] pass(boolean confirm) {
+        Form f = new Form();
+        JPasswordField a = new JPasswordField(25), b = new JPasswordField(25);
+        f.field("Passphrase", a);
+        if (confirm) f.field("Repeat", b);
+        if (!f.ok(main, confirm ? "Encrypt project · keep the passphrase safe" : "Unlock project"))
+            return null;
+        char[] p = a.getPassword(), second = b.getPassword();
+        boolean valid = !confirm || (p.length >= 12 && Arrays.equals(p, second));
+        Arrays.fill(second, '\0');
+        a.setText("");
+        b.setText("");
+        if (valid) return p;
+        Arrays.fill(p, '\0');
+        error(main, "Use at least 12 characters and enter the same passphrase twice.");
+        return null;
+    }
+
+    private void open() {
+        switchProject(() -> chooseProject(false));
+    }
+
+    private void chooseProject(boolean recovery) {
+        Path path = choose(recovery ? "Recover from .lmap.history" : "Open project", "lmap", false);
+        if (path == null) return;
+        char[] password = pass(false);
+        if (password != null)
+            runIO(
+                    () -> ProjectStore.open(path, password),
+                    result -> {
+                        if (recovery || path.getParent().toString().endsWith(".lmap.history")) {
+                            result.store().destroy();
+                            install(result.assessment(), null);
+                            project.snapshotName = "";
+                            dirty();
+                            JOptionPane.showMessageDialog(
+                                    main, "Recovered in memory. Save a separate encrypted copy.");
+                        } else install(result.assessment(), result.store());
+                    });
+    }
+
+    void versions() {
+        if (store == null) {
+            JOptionPane.showMessageDialog(main, "Save an encrypted .lmap first.");
+            return;
+        }
+        workspace.versions(store);
+    }
+
+    private void saveAs() {
+        Path path = choose("Save encrypted engagement", "lmap", true);
+        if (path == null) return;
+        if (path.getParent().toString().endsWith(".lmap.history")) {
+            error(main, "Choose a location outside the backup folder.");
+            return;
+        }
+        char[] password = pass(true);
+        if (password == null) return;
+        Assessment snapshot = project.copy();
+        runIO(
+                () -> {
+                    ProjectStore next = ProjectStore.create(path, password);
+                    try {
+                        next.save(snapshot);
+                        return next;
+                    } catch (Exception ex) {
+                        next.destroy();
+                        throw ex;
+                    }
+                },
+                next -> {
+                    if (store != null) io.execute(store::destroy);
+                    store = next;
+                    modified = false;
+                    saveFailed = false;
+                    status();
+                });
+    }
+
+    private void save(boolean manual) {
+        if (closed || busy || switching || (!manual && (saveFailed || !modified))) return;
+        if (store == null) {
+            if (manual) saveAs();
+            return;
+        }
+        if (saving) {
+            scheduleSave();
+            return;
+        }
+        autosave.stop();
+        saving = true;
+        status();
+        ProjectStore dest = store;
+        long saved = revision;
+        // A clean manual save only checks the file. It must not rotate automatic backups.
+        Assessment snapshot = modified ? project.copy() : null;
+        io.execute(
+                () -> {
+                    Exception failure = null;
+                    try {
+                        if (snapshot == null) dest.checkCurrent();
+                        else dest.save(snapshot);
+                    } catch (Exception e) {
+                        failure = e;
+                    }
+                    Exception result = failure;
+                    SwingUtilities.invokeLater(
+                            () -> {
+                                if (dest != store || closed) return;
+                                saving = false;
+                                saveFailed = result != null;
+                                if (result != null) {
+                                    modified = true;
+                                    autosave.stop();
+                                    problem(result);
+                                } else if (revision == saved) modified = false;
+                                status();
+                            });
+                });
+    }
+
+    private void legacy() {
+        Path p = choose("Import v1 JSON", "json", false);
+        if (p == null) return;
+        runIO(
+                () ->
+                        ProjectStore.legacy(
+                                new String(
+                                        ProjectStore.read(p, ProjectStore.LIMIT),
+                                        StandardCharsets.UTF_8)),
+                a -> {
+                    int choice =
+                            JOptionPane.showOptionDialog(
+                                    main,
+                                    "Imported requests are reconstructed from v1 fields.",
+                                    "Import validated map",
+                                    JOptionPane.DEFAULT_OPTION,
+                                    JOptionPane.QUESTION_MESSAGE,
+                                    null,
+                                    new Object[] {
+                                        "Open as separate project", "Append to current", "Cancel"
+                                    },
+                                    "Cancel");
+                    if (choice == 0)
+                        switchProject(
+                                () -> {
+                                    install(a, null);
+                                    dirty();
+                                });
+                    if (choice == 1)
+                        change(
+                                () -> {
+                                    int y =
+                                            project.nodes.stream()
+                                                    .mapToInt(n -> n.y + 200)
+                                                    .max()
+                                                    .orElse(0);
+                                    for (RequestNode n : a.nodes)
+                                        n.y = RequestNode.coordinate(n.y + y);
+                                    project.nodes.addAll(a.nodes);
+                                });
+                });
+    }
+
+    private void openJson() {
+        switchProject(this::chooseJson);
+    }
+
+    private void chooseJson() {
+        Path p = choose("Open full v2 / v3 JSON", "json", false);
+        if (p == null) return;
+        runIO(
+                () -> ProjectStore.parse(ProjectStore.read(p, ProjectStore.LIMIT)),
+                a -> {
+                    install(a, null);
+                    dirty();
+                });
+    }
+
+    void report() {
+        ReportBuilder.open(this);
+    }
+
+    private void exportJson() {
+        int mode =
+                JOptionPane.showOptionDialog(
+                        main,
+                        "Full project contains unencrypted HTTP messages, secrets, notes"
+                                + " and attachments.",
+                        "Export",
+                        JOptionPane.DEFAULT_OPTION,
+                        JOptionPane.WARNING_MESSAGE,
+                        null,
+                        new Object[] {"Anonymous summary", "Full private JSON", "Cancel"},
+                        "Anonymous summary");
+        if (mode != 0 && mode != 1) return;
+        Path path = choose("Export", "json", true);
+        if (path == null) return;
+        Assessment a = project.copy();
+        runIO(
+                () -> {
+                    String content = mode == 0 ? Report.summary(a) : ProjectStore.JSON.toJson(a);
+                    byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+                    if (bytes.length > ProjectStore.LIMIT)
+                        throw new java.io.IOException("Export exceeds 128 MiB");
+                    ProjectStore.atomic(path, bytes);
+                    return true;
+                },
+                ok -> JOptionPane.showMessageDialog(main, "Export complete."));
+    }
+
+    private void problem(Throwable cause) {
+        String message =
+                cause instanceof AEADBadTagException
+                        ? "Incorrect passphrase or changed file."
+                        : cause instanceof java.io.IOException
+                                        || cause.getClass() == IllegalArgumentException.class
+                                ? cause.getMessage()
+                                : "Invalid data or operation failed ("
+                                        + cause.getClass().getSimpleName()
+                                        + ").";
+        error(
+                main,
+                presentation ? "Save failed. Exit presentation and check your project." : message);
+    }
+
+    <T> void runIO(Callable<T> task, Consumer<T> success) {
+        busy = true;
+        autosave.stop();
+        JDialog progress =
+                new JDialog(
+                        SwingUtilities.getWindowAncestor(main),
+                        "Logic Mapper",
+                        Dialog.ModalityType.APPLICATION_MODAL);
+        progress.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+        progress.add(new JLabel("   Processing local data…   ", SwingConstants.CENTER));
+        progress.setSize(300, 96);
+        progress.setLocationRelativeTo(main);
+        Future<T> result = io.submit(task);
+        io.execute(() -> SwingUtilities.invokeLater(progress::dispose));
+        progress.setVisible(true);
+        busy = false;
+        try {
+            if (!closed) success.accept(result.get());
+        } catch (Exception e) {
+            problem(e instanceof ExecutionException ? e.getCause() : e);
+        }
+        scheduleSave();
+    }
+
     public void shutdown() {
-        ioExecutor.shutdownNow();
+        Runnable close =
+                () -> {
+                    if (closed) return;
+                    closed = true;
+                    autosave.stop();
+                    ProjectStore dest = store;
+                    if (dest != null) {
+                        Assessment snapshot = project.copy();
+                        boolean flush = modified && !saveFailed;
+                        io.execute(
+                                () -> {
+                                    try {
+                                        if (flush) dest.save(snapshot);
+                                    } catch (Exception ex) {
+                                        api.logging().logToError("Logic Mapper final save failed.");
+                                    } finally {
+                                        dest.destroy();
+                                    }
+                                });
+                    }
+                    io.shutdown();
+                };
+        // Burp may unload us off the EDT. Wait for both the snapshot and the queued file write
+        // before returning, without depending on a completion event from the Swing thread.
+        FutureTask<Void> prepare = new FutureTask<>(close, null);
+        if (SwingUtilities.isEventDispatchThread()) prepare.run();
+        else SwingUtilities.invokeLater(prepare);
+        try {
+            prepare.get(5, TimeUnit.SECONDS);
+            if (!io.awaitTermination(10, TimeUnit.SECONDS))
+                api.logging().logToError("Logic Mapper is still saving during unload.");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException ex) {
+            api.logging().logToError("Logic Mapper could not confirm shutdown.");
+        }
     }
 }
