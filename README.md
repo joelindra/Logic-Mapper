@@ -64,7 +64,8 @@ Search includes labels, notes, metadata and review text. It excludes raw message
 - **Rules** store the expected behavior, what the reviewer observed and the outcome. Coverage excludes entries marked **N/A**. A dash means there are no applicable requirements.
 - **Findings** can link to several steps. Each linked rule or evidence item must belong to one of those steps. The latest dated review determines the finding status. The last entry wins a same-day tie.
 - **Retests** use `YYYY-MM-DD` and may occur on the initial review date or later. A rule's outcome changes only when the reviewer explicitly reassesses it. Conflicting same-day outcomes are flagged.
-- **Evidence** keeps originals, revisions and attachments separate. **Compare** highlights text changes and changed pixels in equal-sized images. **Annotate** stores comments separately. Mark a comment to include it in the report appendix.
+- **Evidence → View** opens HTTP records in Burp's read-only request and response editors. A response tab appears only when a response was recorded. The same editors appear in **Retest & history**. Attachments open as images or text.
+- **Compare** highlights text changes and changed pixels in equal-sized images. **Annotate** stores comments separately. Mark a comment to include it in the report appendix.
 - **Timeline** combines review dates, capture times and up to 1,000 edit events. History is editable. Record digests check consistency with stored content and do not establish independent proof of origin.
 
 ## Reports

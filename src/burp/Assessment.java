@@ -37,6 +37,7 @@ final class Assessment {
     List<Event> events = new ArrayList<>();
     transient Map<String, RequestNode> byId;
     transient Map<String, List<Finding>> byStep, byRule;
+    private transient Coverage cachedCoverage;
 
     void reindex() {
         byId = new HashMap<>();
@@ -296,6 +297,7 @@ final class Assessment {
             throw new IllegalArgumentException("Unlink the step from findings first.");
         node.evidence.forEach(e -> annotations.remove(e.id()));
         nodes.remove(node);
+        cachedCoverage = null;
         byStep = null;
         byId = null;
         byRule = null;
@@ -309,15 +311,37 @@ final class Assessment {
     }
 
     static Coverage coverage(Stream<Rule> stream) {
-        List<Rule> plan = stream.filter(r -> !REVIEW[3].equals(r.progress)).toList();
-        return new Coverage(
-                plan.stream().filter(r -> REVIEW[2].equals(r.progress)).count(),
-                plan.size(),
-                plan.stream().filter(r -> REVIEW[1].equals(r.progress)).count());
+        return coverage(stream::iterator);
+    }
+
+    static Coverage coverage(Iterable<Rule> rules) {
+        long reviewed = 0, planned = 0, inProgress = 0;
+        for (Rule rule : rules) {
+            String progress = rule.progress;
+            if (REVIEW[3].equals(progress)) continue;
+            planned++;
+            if (REVIEW[2].equals(progress)) reviewed++;
+            else if (REVIEW[1].equals(progress)) inProgress++;
+        }
+        return new Coverage(reviewed, planned, inProgress);
+    }
+
+    // Structural and rule edits finish in refresh(). Layout, zoom and notes leave counts intact.
+    void refreshCoverage() {
+        long reviewed = 0, planned = 0, inProgress = 0;
+        for (RequestNode node : nodes) {
+            Coverage step = coverage(node.rules);
+            node.coverageLabel = step.label();
+            reviewed += step.reviewed;
+            planned += step.planned;
+            inProgress += step.inProgress;
+        }
+        cachedCoverage = new Coverage(reviewed, planned, inProgress);
     }
 
     Coverage coverage() {
-        return coverage(nodes.stream().flatMap(n -> n.rules.stream()));
+        if (cachedCoverage == null) refreshCoverage();
+        return cachedCoverage;
     }
 
     // A map import is staged before being committed. Never merge clients by accident.

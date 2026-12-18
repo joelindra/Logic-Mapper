@@ -358,6 +358,7 @@ public class LogicMapperTab {
 
     void refresh() {
         project.reindex();
+        project.refreshCoverage();
         canvas.reset();
         canvas.layoutMap();
         select(selected());
@@ -399,16 +400,17 @@ public class LogicMapperTab {
         if (presentation || busy || closed) return;
         checkpoint(label, keys);
         update.run();
-        dirty();
+        markModified();
         refresh();
     }
 
     void noteChanged(RequestNode n, String value) {
         if (!n.id.equals(lastNote)) checkpoint("Edit notes · " + n.title, List.of(n.id));
         lastNote = n.id;
+        boolean markerChanged = n.notes.isBlank() != value.isBlank();
         n.notes = value;
         dirty();
-        canvas.repaint();
+        if (markerChanged) canvas.repaintNote(n);
     }
 
     private void history(Deque<Edit> from, Deque<Edit> to) {
@@ -421,7 +423,7 @@ public class LogicMapperTab {
         } else project.nodes.replaceAll(n -> e.changed.getOrDefault(n.id, n));
         selection = e.selected;
         log((from == undo ? "Undo · " : "Redo · ") + e.label);
-        dirty();
+        markModified();
         refresh();
     }
 
@@ -434,9 +436,14 @@ public class LogicMapperTab {
     }
 
     void dirty() {
+        boolean wasModified = modified;
+        markModified();
+        if (!wasModified) status();
+    }
+
+    private void markModified() {
         modified = true;
         revision++;
-        status();
         scheduleSave();
     }
 

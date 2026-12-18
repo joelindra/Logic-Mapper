@@ -168,7 +168,7 @@ final class NodeDetailsPanel extends JPanel {
                                                 Ui.show(
                                                         this,
                                                         "Evidence",
-                                                        EvidenceView.view(e),
+                                                        EvidenceView.view(tab.api, e),
                                                         850,
                                                         620))));
         tools.add(button("Attach file", this::attach));

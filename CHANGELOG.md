@@ -35,6 +35,9 @@ This update adds project history, structured reviews and report exports to the o
 
 ### Fixed during development
 
+- Editing notes reuses cached project coverage and repaints only the affected step when its notes indicator changes.
+- Canvas redraws use precomputed coverage labels for each step, including during zoom and drag operations.
+- HTTP evidence and retest previews use Burp's native read-only editors. Attachment previews retain their image and text views.
 - Repeated saves of unchanged content preserve earlier automatic backups.
 - Imports and manual edits reject impossible calendar dates and follow-ups that precede the initial review.
 - Adding a note clears the previous multi-selection and reopens a hidden inspector.

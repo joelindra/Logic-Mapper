@@ -430,6 +430,22 @@ final class LogicMapperCanvas extends JPanel {
         return zoom;
     }
 
+    void repaintNote(RequestNode n) {
+        if (tab.presentation
+                || !visible[0]
+                || zoom < .25
+                || !n.before.isBlank()
+                || !n.after.isBlank()
+                || tab.project.folded.contains(n.group)) return;
+        Point p = positions.get(n.id);
+        if (p == null) return;
+        repaint(
+                (int) (p.x * zoom) - 2,
+                (int) (p.y * zoom) - 2,
+                (int) Math.ceil(W * zoom) + 4,
+                (int) Math.ceil(H * zoom) + 4);
+    }
+
     // Project switches restore the scale before laying out and focusing the new map.
     void resetProjectZoom() {
         updateZoom(1);
@@ -798,7 +814,7 @@ final class LogicMapperCanvas extends JPanel {
                     visible[2]
                             ? n.rules.size() + (n.rules.size() == 1 ? " rule   " : " rules   ")
                             : "";
-            if (visible[3]) info += "Reviewed " + Assessment.coverage(n.rules.stream()).label();
+            if (visible[3]) info += "Reviewed " + n.coverageLabel;
             g.drawString(info, x + 12, y + 88);
             List<Assessment.Finding> findings = tab.project.linked(n);
             if (!findings.isEmpty()) {

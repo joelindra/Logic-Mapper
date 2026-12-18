@@ -20,6 +20,7 @@ final class RequestNode {
     int x = 40, y = 60;
     List<Assessment.Connection> links = new ArrayList<>();
     List<Assessment.Rule> rules = new ArrayList<>();
+    transient String coverageLabel = "—";
     List<Evidence> evidence = new ArrayList<>();
 
     Evidence original() {

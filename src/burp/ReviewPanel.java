@@ -457,7 +457,7 @@ final class ReviewPanel {
                     e -> {
                         Evidence item = items.getSelectedValue();
                         preview.removeAll();
-                        if (item != null) preview.add(EvidenceView.view(item));
+                        if (item != null) preview.add(EvidenceView.view(tab.api, item));
                         preview.revalidate();
                         preview.repaint();
                     });
@@ -494,7 +494,7 @@ final class ReviewPanel {
             for (int i = 0; i < names.size(); i++) {
                 String name = names.get(i);
                 List<Rule> rules = n.rules.stream().filter(r -> name.equals(r.category())).toList();
-                Coverage score = Assessment.coverage(rules.stream());
+                Coverage score = Assessment.coverage(rules);
                 row[i + 1] =
                         rules.isEmpty()
                                 ? "—"

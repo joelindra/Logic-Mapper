@@ -9,6 +9,8 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.function.Function;
 
 import javax.imageio.*;
 import javax.imageio.stream.MemoryCacheImageInputStream;
@@ -113,33 +115,35 @@ final class Comparison {
         return e + "\n\n" + e.host() + "\nID\n" + e.id() + "\n\nSHA-256\n" + e.sha256();
     }
 
-    interface Loader {
-        Object load() throws Exception;
+    static JPanel lazy(Callable<?> loader) {
+        return lazy(loader, value -> {
+            if (value instanceof BufferedImage image)
+                return new JScrollPane(new JLabel(new ImageIcon(image)));
+            if (value instanceof Changes c) return c.render();
+            return new JScrollPane(read(value.toString()));
+        });
     }
 
-    static JPanel lazy(Loader loader) {
+    // Decode only the visible tab in the worker. Create and populate editors on the Swing thread.
+    static <T> JPanel lazy(Callable<T> loader, Function<T, Component> render) {
         JPanel p = panel(new JLabel("Loading local evidence…", SwingConstants.CENTER), null, null);
         p.addHierarchyListener(
                 event -> {
                     if (!p.isShowing() || p.getClientProperty("started") != null) return;
                     p.putClientProperty("started", true);
-                    new SwingWorker<Object, Void>() {
-                        protected Object doInBackground() throws Exception {
-                            return loader.load();
+                    new SwingWorker<T, Void>() {
+                        protected T doInBackground() throws Exception {
+                            return loader.call();
                         }
 
                         protected void done() {
                             p.removeAll();
                             try {
-                                Object value = get();
-                                if (value instanceof BufferedImage image)
-                                    p.add(new JScrollPane(new JLabel(new ImageIcon(image))));
-                                else if (value instanceof Changes c) p.add(c.render());
-                                else p.add(new JScrollPane(read(value.toString())));
+                                p.add(render.apply(get()));
                             } catch (Exception ex) {
                                 p.add(
                                         new JLabel(
-                                                "Preview unavailable. Check attachment format or"
+                                                "Preview unavailable. Check evidence format or"
                                                     + " size."));
                             }
                             p.revalidate();
